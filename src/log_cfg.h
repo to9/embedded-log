@@ -38,32 +38,47 @@
 #ifndef LOG_CFG_H
 #define LOG_CFG_H
 
-// Disable log output
+/* 编译期配置，均可用 -D 覆盖 */
+
+// 关闭所有日志
 // #define LOG_DISABLE
 
-// Enable full path display of file in output as long
+// 编译期等级裁剪：高于该等级的宏编译为空（值越大越详细），默认 VERBOSE
+// #define LOG_ACTIVE_LEVEL LOG_LEVEL_WARNING
+
+// 输出文件全路径（不定义则只输出文件名）
 #define LOG_FILE_FULL_PATH
 
-// Enable newline and setting output newline sign
+// 用系统 strrchr 取文件名（不定义则用库内置实现）
+// #define LOG_STRCHR_SYS
+
+// 行尾追加换行
 #define LOG_NEWLINE_ENABLE
 #define LOG_NEWLINE "\r\n"
 
-// Enable log color 
-#define LOG_COLOR_ENABLE
-
-// Enable log tags 
+// 等级标签前缀 [INF]/[ERR]
 #define LOG_TAGS_ENABLE
 
-// Customize log output colors according to log levels，use ANSI Escape Codes in a terminal.
-// #define LOG_ASS_COLOR "\x1B[95m"
-// #define LOG_ERR_COLOR "\x1B[91m"
-// #define LOG_WRN_COLOR "\x1B[93m"
-// #define LOG_INF_COLOR "\x1B[94m"
-// #define LOG_DBG_COLOR "\x1B[92m"
+// 彩色输出
+#define LOG_COLOR_ENABLE
+
+// 按等级自定义文本颜色
+// #define LOG_ASS_COLOR "\x1B[95m"   // 亮品红
+// #define LOG_ERR_COLOR "\x1B[91m"   // 亮红
+// #define LOG_WRN_COLOR "\x1B[93m"   // 亮黄
+// #define LOG_INF_COLOR "\x1B[94m"   // 亮蓝
+// #define LOG_DBG_COLOR "\x1B[92m"   // 亮绿
+// #define LOG_VBS_COLOR "\x1B[96m"   // 亮青
+
+// 按等级自定义 hex 输出颜色
 // #define LOG_ASS_HEX_COLOR "\x1B[95m"
 // #define LOG_ERR_HEX_COLOR "\x1B[91m"
 // #define LOG_WRN_HEX_COLOR "\x1B[93m"
 // #define LOG_INF_HEX_COLOR "\x1B[94m"
 // #define LOG_DBG_HEX_COLOR "\x1B[92m"
+// #define LOG_VBS_HEX_COLOR "\x1B[96m"
+
+// 自定义格式化函数（默认 vsnprintf，支持 float/double）
+// #define LOG_VSNPRINTF tiny_vsnprintf
 
 #endif  // LOG_CFG_H
