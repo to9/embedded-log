@@ -40,6 +40,10 @@
 
 #include "log_cfg.h"
 
+#include <stdarg.h>
+#include <stddef.h>
+#include <string.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -47,27 +51,65 @@ extern "C" {
 // software version number
 #define LOG_VERSION "2.0.0"
 
-// 定义日志等级
-typedef enum LOG_LEVEL {
-  LOG_LEVEL_CLOSE = 0,
-  LOG_LEVEL_ASSERT,
-  LOG_LEVEL_ERROR,
-  LOG_LEVEL_WARNING,
-  LOG_LEVEL_INFO,
-  LOG_LEVEL_DEBUG,
-  LOG_LEVEL_VERBOSE
-} LogLevel;
+// 定义日志等级：用预处理宏（而非枚举），便于在 #if 中做编译期裁剪
+#define LOG_LEVEL_CLOSE 0
+#define LOG_LEVEL_ASSERT 1
+#define LOG_LEVEL_ERROR 2
+#define LOG_LEVEL_WARNING 3
+#define LOG_LEVEL_INFO 4
+#define LOG_LEVEL_DEBUG 5
+#define LOG_LEVEL_VERBOSE 6
 
-extern unsigned char g_log_level;
+typedef int LogLevel;
 
-// 定义打印函数和钩子函数
-extern void (*log_hook)(const char *str);
-extern void log_init(char *buff, unsigned int buff_len, void (*hook)(const char *));
-extern void log_set_level(LogLevel level);
+// 编译期等级裁剪：编译期过滤高于 LOG_ACTIVE_LEVEL 的日志，减小体积。
+// 值越大越详细；设为某等级后，高于该等级的宏退化为空语句。
+#ifndef LOG_ACTIVE_LEVEL
+#define LOG_ACTIVE_LEVEL LOG_LEVEL_VERBOSE
+#endif
+
+// 分支预测提示：把常见路径放 if 条件，帮助 CPU 分支预测
+#if defined(__GNUC__) || defined(__clang__)
+#define LOG_LIKELY(x) __builtin_expect(!!(x), 1)
+#define LOG_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define LOG_LIKELY(x) (x)
+#define LOG_UNLIKELY(x) (x)
+#endif
+
+// 输出回调：把 data[0..len) 交给 UART/DMA/RTT 等后端
+typedef void (*log_put_fn)(const char *data, size_t len);
+
+// 格式化函数：默认 vsnprintf，可用 LOG_VSNPRINTF 覆盖为轻量实现
+typedef int (*log_vsnprintf_fn)(char *buf, size_t size, const char *fmt, va_list ap);
+
+typedef void (*log_lock_fn)(void);
+typedef void (*log_unlock_fn)(void);
+typedef unsigned long (*log_time_fn)(void);  // 通常返回 ms
+
+// 集中配置
+typedef struct {
+  char *buffer;       // 工作缓冲（RAM 常驻，用户提供）
+  size_t buffer_size; // 缓冲字节数
+  log_put_fn put;     // 输出回调，NULL = 丢弃输出
+  LogLevel level;     // 初始等级，默认 LOG_LEVEL_VERBOSE
+  log_lock_fn lock;     // NULL = 不加锁
+  log_unlock_fn unlock; // NULL = 不解锁
+  log_time_fn time;     // NULL = 不输出时间戳  
+} log_cfg_t;
+
+void log_init(const log_cfg_t *cfg);
+void log_set_level(LogLevel level);
+LogLevel log_get_level(void);
 
 #ifndef LOG_DISABLE
-extern void printk(const char *format, ...);
-extern int printk_hex(unsigned char *buff, unsigned int count, const char *color);
+// 核心写入：按等级判断 + 拼 tag/文件/行号 + 格式化 + 输出
+void log_write(LogLevel level, const char *tag, const char *color,
+               const char *file, const char *func, int line,
+               const char *fmt, ...);
+// 核心 hex 输出
+void log_write_hex(LogLevel level, const void *data, size_t len,
+                   const char *color);
 
 // font color
 #define LOG_COLOR_NORMAL "\x1B[0m"
@@ -223,157 +265,490 @@ extern char *strrchr_1(char *string, int ch);
 #define LOG_FILE_NAME __FILE__
 #endif
 
-// log color
+// log color：关闭颜色时，颜色参数为空串，且不追加复位码
 #ifdef LOG_COLOR_ENABLE
-#define LOG_CALL_TPYE(tag, tag_color, msg, format, ...) \
-  printk("%s%s%s(%d): %s" format "%s" LOG_NEWLINE_CHAR, tag_color, tag, LOG_FILE_NAME, __LINE__, msg, ##__VA_ARGS__, LOG_COLOR_NORMAL)
-
-#define LOG_HEX_CALL_TPYE(data, len, tag_color) printk_hex(data, len, tag_color)
+#define LOG_COLOR_USE(color) (color)
 #else
-#define LOG_CALL_TPYE(tag, tag_color, msg, format, ...) \
-  printk("%s%s%s(%d): " format "%s%s" LOG_NEWLINE_CHAR, "", tag, LOG_FILE_NAME, __LINE__, ##__VA_ARGS__, #msg, "")
-
-#define LOG_HEX_CALL_TPYE(data, len, tag_color) printk_hex(data, len, NULL)
+#define LOG_COLOR_USE(color) ""
 #endif
 
-#endif  // LOG_DISABLE
-
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_ASSERT
 // ASSERT
-#if !defined(LOG_DISABLE)
-
-#define LOG_ASS(EX, ...)                                                              \
-  do {                                                                                \
-    if (!(EX)) {                                                                      \
-      LOG_CALL_TPYE(LOG_TAG_ASS, LOG_TAG_ASS_COLOR, "assert: '" #EX "' failed.", ""); \
-    }                                                                                 \
-  } while (0)
-
-#define LOG_ASS_MSG(EX, format, ...)                                                                         \
-  do {                                                                                                       \
-    if (!(EX)) {                                                                                             \
-      LOG_CALL_TPYE(LOG_TAG_ASS, LOG_TAG_ASS_COLOR, "assert: '" #EX "' failed. => ", format, ##__VA_ARGS__); \
-    }                                                                                                        \
-  } while (0)
-
-#define LOG_ASS_HEX(EX, format, buff, len)                                                        \
-  do {                                                                                            \
-    if (g_log_level >= LOG_LEVEL_ASSERT) {                                                        \
-      if (!(EX)) {                                                                                \
-        LOG_CALL_TPYE(LOG_TAG_ASS, LOG_TAG_ASS_COLOR, "assert: '" #EX "' failed. => %s", format); \
-        LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_ASS_HEX_COLOR);                                      \
-      }                                                                                           \
-    }                                                                                             \
-  } while (0)
-
-#else
-#define LOG_ASS(...)
-#define LOG_ASS_HEX(...)
-#endif
-
-// ERROR
-#if !defined(LOG_DISABLE)
-#define LOG_ERR(format, ...)                                                    \
+#define LOG_ASS(EX, ...)                                                        \
   do {                                                                          \
-    if (g_log_level >= LOG_LEVEL_ERROR) {                                       \
-      LOG_CALL_TPYE(LOG_TAG_ERR, LOG_TAG_ERR_COLOR, "", format, ##__VA_ARGS__); \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!(EX))) {                                                \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #EX "' failed.");                                 \
+      }                                                                         \
     }                                                                           \
   } while (0)
 
-#define LOG_ERR_HEX(format, buff, len)                                     \
-  do {                                                                     \
-    if (g_log_level >= LOG_LEVEL_ERROR) {                                  \
-      LOG_CALL_TPYE(LOG_TAG_ERR, LOG_TAG_ERR_HEX_COLOR, "", "%s", format); \
-      LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_ERR_HEX_COLOR);                 \
-    }                                                                      \
+#define LOG_ASS_MSG(EX, format, ...)                                            \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!(EX))) {                                                \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #EX "' failed. => " format, ##__VA_ARGS__);       \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_HEX(EX, format, buff, len)                                      \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!(EX))) {                                                \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #EX "' failed. => %s", (format));                 \
+        log_write_hex(LOG_LEVEL_ASSERT, (buff), (len),                          \
+                      LOG_COLOR_USE(LOG_TAG_ASS_HEX_COLOR));                    \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+// CHECK 断言族：比较/判空/字符串/浮点/下标，失败时打印实际值
+#define LOG_ASS_CMP(op_str, op, a, b)                                          \
+  do {                                                                         \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                     \
+      if (LOG_UNLIKELY(!((a) op (b)))) {                                       \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                               \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                            \
+                  LOG_FILE_NAME, __func__, __LINE__,                           \
+                  "assert: '" #a " " op_str " " #b "' failed. (%lld vs %lld)", \
+                  (long long)(a), (long long)(b));                             \
+      }                                                                        \
+    }                                                                          \
+  } while (0)
+#define LOG_ASS_EQ(a, b) LOG_ASS_CMP("==", ==, a, b)
+#define LOG_ASS_NE(a, b) LOG_ASS_CMP("!=", !=, a, b)
+#define LOG_ASS_LT(a, b) LOG_ASS_CMP("<",  <,  a, b)
+#define LOG_ASS_LE(a, b) LOG_ASS_CMP("<=", <=, a, b)
+#define LOG_ASS_GT(a, b) LOG_ASS_CMP(">",  >,  a, b)
+#define LOG_ASS_GE(a, b) LOG_ASS_CMP(">=", >=, a, b)
+
+#define LOG_ASS_NOTNULL(p)                                                      \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY((p) == NULL)) {                                          \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #p "' must be non-NULL.");                        \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_STREQ(s1, s2)                                                   \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(strcmp((const char *)(s1), (const char *)(s2)) != 0)) {  \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #s1 " == " #s2 "' failed. (\"%s\" vs \"%s\")",    \
+                  (const char *)(s1), (const char *)(s2));                      \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_STRNE(s1, s2)                                                   \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(strcmp((const char *)(s1), (const char *)(s2)) == 0)) {  \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #s1 " != " #s2 "' failed. (\"%s\" vs \"%s\")",    \
+                  (const char *)(s1), (const char *)(s2));                      \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_NEAR(a, b, margin)                                              \
+  do {                                                                          \
+    double _la = (double)(a), _lb = (double)(b), _lm = (double)(margin);        \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!(_la <= _lb + _lm && _la >= _lb - _lm))) {              \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #a " ~= " #b "' failed. (%g vs %g, margin %g)",   \
+                  _la, _lb, _lm);                                               \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_INDEX(i, arr)                                                   \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!((i) < (sizeof(arr) / sizeof((arr)[0]))))) {            \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #i "' out of range for '" #arr "'.");             \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+
+#define LOG_ASS_BOUND(b, arr)                                                   \
+  do {                                                                          \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ASSERT)) {                      \
+      if (LOG_UNLIKELY(!((b) <= (sizeof(arr) / sizeof((arr)[0]))))) {           \
+        log_write(LOG_LEVEL_ASSERT, LOG_TAG_ASS,                                \
+                  LOG_COLOR_USE(LOG_TAG_ASS_COLOR),                             \
+                  LOG_FILE_NAME, __func__, __LINE__,                            \
+                  "assert: '" #b "' exceeds bound of '" #arr "'.");             \
+      }                                                                         \
+    }                                                                           \
+  } while (0)
+#else
+#define LOG_ASS(...)
+#define LOG_ASS_MSG(...)
+#define LOG_ASS_HEX(...)
+#define LOG_ASS_EQ(...)
+#define LOG_ASS_NE(...)
+#define LOG_ASS_LT(...)
+#define LOG_ASS_LE(...)
+#define LOG_ASS_GT(...)
+#define LOG_ASS_GE(...)
+#define LOG_ASS_NOTNULL(...)
+#define LOG_ASS_STREQ(...)
+#define LOG_ASS_STRNE(...)
+#define LOG_ASS_NEAR(...)
+#define LOG_ASS_INDEX(...)
+#define LOG_ASS_BOUND(...)
+#endif
+
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_ERROR
+// ERROR
+#define LOG_ERR_TAG(tag, ...)                                                    \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ERROR)) {                        \
+      log_write(LOG_LEVEL_ERROR, "[" #tag "] ",                                  \
+                LOG_COLOR_USE(LOG_TAG_ERR_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+#define LOG_ERR(...)                                                             \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ERROR)) {                        \
+      log_write(LOG_LEVEL_ERROR, LOG_TAG_ERR,                                    \
+                LOG_COLOR_USE(LOG_TAG_ERR_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+
+#define LOG_ERR_HEX(msg, data, len)                                              \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_ERROR)) {                        \
+      log_write(LOG_LEVEL_ERROR, LOG_TAG_ERR,                                    \
+                LOG_COLOR_USE(LOG_TAG_ERR_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, "%s", (msg));                 \
+      log_write_hex(LOG_LEVEL_ERROR, (data), (len),                              \
+                    LOG_COLOR_USE(LOG_TAG_ERR_HEX_COLOR));                       \
+    }                                                                            \
+  } while (0)
+
+#define LOG_ERR_IF(condition, ...)                                               \
+  do {                                                                           \
+    if (condition) {                                                             \
+      LOG_ERR(__VA_ARGS__);                                                      \
+    }                                                                            \
+  } while (0)
+
+#define LOG_ERR_EVERY(n, ...)                                                    \
+  do {                                                                           \
+    static unsigned int _log_cnt = 0;                                            \
+    if (++_log_cnt > (unsigned int)(n)) {                                        \
+      _log_cnt -= (unsigned int)(n);                                             \
+    }                                                                            \
+    if (_log_cnt == 1u) {                                                        \
+      LOG_ERR(__VA_ARGS__);                                                      \
+    }                                                                            \
   } while (0)
 #else
 #define LOG_ERR(...)
+#define LOG_ERR_TAG(...)
 #define LOG_ERR_HEX(...)
+#define LOG_ERR_IF(...)
+#define LOG_ERR_EVERY(...)
 #endif
 
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_WARNING
 // WARNING
-#if !defined(LOG_DISABLE)
-#define LOG_WRN(format, ...)                                                    \
-  do {                                                                          \
-    if (g_log_level >= LOG_LEVEL_WARNING) {                                     \
-      LOG_CALL_TPYE(LOG_TAG_WRN, LOG_TAG_WRN_COLOR, "", format, ##__VA_ARGS__); \
-    }                                                                           \
+#define LOG_WRN_TAG(tag, ...)                                                    \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_WARNING)) {                      \
+      log_write(LOG_LEVEL_WARNING, "[" #tag "] ",                                \
+                LOG_COLOR_USE(LOG_TAG_WRN_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+#define LOG_WRN(...)                                                             \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_WARNING)) {                      \
+      log_write(LOG_LEVEL_WARNING, LOG_TAG_WRN,                                  \
+                LOG_COLOR_USE(LOG_TAG_WRN_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
   } while (0)
 
-#define LOG_WRN_HEX(format, buff, len)                                     \
-  do {                                                                     \
-    if (g_log_level >= LOG_LEVEL_WARNING) {                                \
-      LOG_CALL_TPYE(LOG_TAG_WRN, LOG_TAG_WRN_HEX_COLOR, "", "%s", format); \
-      LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_WRN_HEX_COLOR);                 \
-    }                                                                      \
+#define LOG_WRN_HEX(msg, data, len)                                              \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_WARNING)) {                      \
+      log_write(LOG_LEVEL_WARNING, LOG_TAG_WRN,                                  \
+                LOG_COLOR_USE(LOG_TAG_WRN_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, "%s", (msg));                 \
+      log_write_hex(LOG_LEVEL_WARNING, (data), (len),                            \
+                    LOG_COLOR_USE(LOG_TAG_WRN_HEX_COLOR));                       \
+    }                                                                            \
+  } while (0)
+
+#define LOG_WRN_IF(condition, ...)                                               \
+  do {                                                                           \
+    if (condition) {                                                             \
+      LOG_WRN(__VA_ARGS__);                                                      \
+    }                                                                            \
+  } while (0)
+
+#define LOG_WRN_EVERY(n, ...)                                                    \
+  do {                                                                           \
+    static unsigned int _log_cnt = 0;                                            \
+    if (++_log_cnt > (unsigned int)(n)) {                                        \
+      _log_cnt -= (unsigned int)(n);                                             \
+    }                                                                            \
+    if (_log_cnt == 1u) {                                                        \
+      LOG_WRN(__VA_ARGS__);                                                      \
+    }                                                                            \
   } while (0)
 #else
 #define LOG_WRN(...)
+#define LOG_WRN_TAG(...)
 #define LOG_WRN_HEX(...)
+#define LOG_WRN_IF(...)
+#define LOG_WRN_EVERY(...)
 #endif
 
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_INFO
 // INFO
-#if !defined(LOG_DISABLE)
-#define LOG_INF(format, ...)                                                    \
-  do {                                                                          \
-    if (g_log_level >= LOG_LEVEL_INFO) {                                        \
-      LOG_CALL_TPYE(LOG_TAG_INF, LOG_TAG_INF_COLOR, "", format, ##__VA_ARGS__); \
-    }                                                                           \
+#define LOG_INF_TAG(tag, ...)                                                    \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_INFO)) {                         \
+      log_write(LOG_LEVEL_INFO, "[" #tag "] ",                                   \
+                LOG_COLOR_USE(LOG_TAG_INF_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+#define LOG_INF(...)                                                             \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_INFO)) {                         \
+      log_write(LOG_LEVEL_INFO, LOG_TAG_INF,                                     \
+                LOG_COLOR_USE(LOG_TAG_INF_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
   } while (0)
 
-#define LOG_INF_HEX(format, buff, len)                                     \
-  do {                                                                     \
-    if (g_log_level >= LOG_LEVEL_INFO) {                                   \
-      LOG_CALL_TPYE(LOG_TAG_INF, LOG_TAG_INF_HEX_COLOR, "", "%s", format); \
-      LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_INF_HEX_COLOR);                 \
-    }                                                                      \
+#define LOG_INF_HEX(msg, data, len)                                              \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_INFO)) {                         \
+      log_write(LOG_LEVEL_INFO, LOG_TAG_INF,                                     \
+                LOG_COLOR_USE(LOG_TAG_INF_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, "%s", (msg));                 \
+      log_write_hex(LOG_LEVEL_INFO, (data), (len),                               \
+                    LOG_COLOR_USE(LOG_TAG_INF_HEX_COLOR));                       \
+    }                                                                            \
+  } while (0)
+
+#define LOG_INF_IF(condition, ...)                                               \
+  do {                                                                           \
+    if (condition) {                                                             \
+      LOG_INF(__VA_ARGS__);                                                      \
+    }                                                                            \
+  } while (0)
+
+#define LOG_INF_EVERY(n, ...)                                                    \
+  do {                                                                           \
+    static unsigned int _log_cnt = 0;                                            \
+    if (++_log_cnt > (unsigned int)(n)) {                                        \
+      _log_cnt -= (unsigned int)(n);                                             \
+    }                                                                            \
+    if (_log_cnt == 1u) {                                                        \
+      LOG_INF(__VA_ARGS__);                                                      \
+    }                                                                            \
   } while (0)
 #else
 #define LOG_INF(...)
+#define LOG_INF_TAG(...)
 #define LOG_INF_HEX(...)
+#define LOG_INF_IF(...)
+#define LOG_INF_EVERY(...)
 #endif
 
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_DEBUG
 // DEBUG
-#if !defined(LOG_DISABLE)
-#define LOG_DBG(format, ...)                                                    \
-  do {                                                                          \
-    if (g_log_level >= LOG_LEVEL_DEBUG) {                                       \
-      LOG_CALL_TPYE(LOG_TAG_DBG, LOG_TAG_DBG_COLOR, "", format, ##__VA_ARGS__); \
-    }                                                                           \
+#define LOG_DBG_TAG(tag, ...)                                                    \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_DEBUG)) {                        \
+      log_write(LOG_LEVEL_DEBUG, "[" #tag "] ",                                  \
+                LOG_COLOR_USE(LOG_TAG_DBG_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+#define LOG_DBG(...)                                                             \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_DEBUG)) {                        \
+      log_write(LOG_LEVEL_DEBUG, LOG_TAG_DBG,                                    \
+                LOG_COLOR_USE(LOG_TAG_DBG_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
   } while (0)
 
-#define LOG_DBG_HEX(format, buff, len)                                     \
-  do {                                                                     \
-    if (g_log_level >= LOG_LEVEL_DEBUG) {                                  \
-      LOG_CALL_TPYE(LOG_TAG_DBG, LOG_TAG_DBG_HEX_COLOR, "", "%s", format); \
-      LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_DBG_HEX_COLOR);                 \
-    }                                                                      \
+#define LOG_DBG_HEX(msg, data, len)                                              \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_DEBUG)) {                        \
+      log_write(LOG_LEVEL_DEBUG, LOG_TAG_DBG,                                    \
+                LOG_COLOR_USE(LOG_TAG_DBG_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, "%s", (msg));                 \
+      log_write_hex(LOG_LEVEL_DEBUG, (data), (len),                              \
+                    LOG_COLOR_USE(LOG_TAG_DBG_HEX_COLOR));                       \
+    }                                                                            \
+  } while (0)
+
+#define LOG_DBG_IF(condition, ...)                                               \
+  do {                                                                           \
+    if (condition) {                                                             \
+      LOG_DBG(__VA_ARGS__);                                                      \
+    }                                                                            \
+  } while (0)
+
+#define LOG_DBG_EVERY(n, ...)                                                    \
+  do {                                                                           \
+    static unsigned int _log_cnt = 0;                                            \
+    if (++_log_cnt > (unsigned int)(n)) {                                        \
+      _log_cnt -= (unsigned int)(n);                                             \
+    }                                                                            \
+    if (_log_cnt == 1u) {                                                        \
+      LOG_DBG(__VA_ARGS__);                                                      \
+    }                                                                            \
   } while (0)
 #else
 #define LOG_DBG(...)
+#define LOG_DBG_TAG(...)
 #define LOG_DBG_HEX(...)
+#define LOG_DBG_IF(...)
+#define LOG_DBG_EVERY(...)
 #endif
 
+#if LOG_ACTIVE_LEVEL >= LOG_LEVEL_VERBOSE
 // VERBOSE
-#if !defined(LOG_DISABLE)
-#define LOG_VBS(format, ...)                                                    \
-  do {                                                                          \
-    if (g_log_level >= LOG_LEVEL_VERBOSE) {                                     \
-      LOG_CALL_TPYE(LOG_TAG_VBS, LOG_TAG_VBS_COLOR, "", format, ##__VA_ARGS__); \
-    }                                                                           \
+#define LOG_VBS_TAG(tag, ...)                                                    \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_VERBOSE)) {                      \
+      log_write(LOG_LEVEL_VERBOSE, "[" #tag "] ",                                \
+                LOG_COLOR_USE(LOG_TAG_VBS_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
+  } while (0)
+#define LOG_VBS(...)                                                             \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_VERBOSE)) {                      \
+      log_write(LOG_LEVEL_VERBOSE, LOG_TAG_VBS,                                  \
+                LOG_COLOR_USE(LOG_TAG_VBS_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, __VA_ARGS__);                 \
+    }                                                                            \
   } while (0)
 
-#define LOG_VBS_HEX(format, buff, len)                                     \
-  do {                                                                     \
-    if (g_log_level >= LOG_LEVEL_VERBOSE) {                                \
-      LOG_CALL_TPYE(LOG_TAG_VBS, LOG_TAG_VBS_HEX_COLOR, "", "%s", format); \
-      LOG_HEX_CALL_TPYE(buff, len, LOG_TAG_VBS_HEX_COLOR);                 \
-    }                                                                      \
+#define LOG_VBS_HEX(msg, data, len)                                              \
+  do {                                                                           \
+    if (LOG_LIKELY(log_get_level() >= LOG_LEVEL_VERBOSE)) {                      \
+      log_write(LOG_LEVEL_VERBOSE, LOG_TAG_VBS,                                  \
+                LOG_COLOR_USE(LOG_TAG_VBS_COLOR),                                \
+                LOG_FILE_NAME, __func__, __LINE__, "%s", (msg));                 \
+      log_write_hex(LOG_LEVEL_VERBOSE, (data), (len),                            \
+                    LOG_COLOR_USE(LOG_TAG_VBS_HEX_COLOR));                       \
+    }                                                                            \
+  } while (0)
+
+#define LOG_VBS_IF(condition, ...)                                               \
+  do {                                                                           \
+    if (condition) {                                                             \
+      LOG_VBS(__VA_ARGS__);                                                      \
+    }                                                                            \
+  } while (0)
+
+#define LOG_VBS_EVERY(n, ...)                                                    \
+  do {                                                                           \
+    static unsigned int _log_cnt = 0;                                            \
+    if (++_log_cnt > (unsigned int)(n)) {                                        \
+      _log_cnt -= (unsigned int)(n);                                             \
+    }                                                                            \
+    if (_log_cnt == 1u) {                                                        \
+      LOG_VBS(__VA_ARGS__);                                                      \
+    }                                                                            \
   } while (0)
 #else
 #define LOG_VBS(...)
+#define LOG_VBS_TAG(...)
 #define LOG_VBS_HEX(...)
+#define LOG_VBS_IF(...)
+#define LOG_VBS_EVERY(...)
 #endif
+
+#else  // LOG_DISABLE
+
+#define LOG_ASS(...)
+#define LOG_ASS_MSG(...)
+#define LOG_ASS_HEX(...)
+#define LOG_ASS_EQ(...)
+#define LOG_ASS_NE(...)
+#define LOG_ASS_LT(...)
+#define LOG_ASS_LE(...)
+#define LOG_ASS_GT(...)
+#define LOG_ASS_GE(...)
+#define LOG_ASS_NOTNULL(...)
+#define LOG_ASS_STREQ(...)
+#define LOG_ASS_STRNE(...)
+#define LOG_ASS_NEAR(...)
+#define LOG_ASS_INDEX(...)
+#define LOG_ASS_BOUND(...)
+
+#define LOG_ERR(...)
+#define LOG_ERR_TAG(...)
+#define LOG_ERR_HEX(...)
+#define LOG_ERR_IF(...)
+#define LOG_ERR_EVERY(...)
+
+#define LOG_WRN(...)
+#define LOG_WRN_TAG(...)
+#define LOG_WRN_HEX(...)
+#define LOG_WRN_IF(...)
+#define LOG_WRN_EVERY(...)
+
+#define LOG_INF(...)
+#define LOG_INF_TAG(...)
+#define LOG_INF_HEX(...)
+#define LOG_INF_IF(...)
+#define LOG_INF_EVERY(...)
+
+#define LOG_DBG(...)
+#define LOG_DBG_TAG(...)
+#define LOG_DBG_HEX(...)
+#define LOG_DBG_IF(...)
+#define LOG_DBG_EVERY(...)
+
+#define LOG_VBS(...)
+#define LOG_VBS_TAG(...)
+#define LOG_VBS_HEX(...)
+#define LOG_VBS_IF(...)
+#define LOG_VBS_EVERY(...)
+
+#endif  // LOG_DISABLE
 
 #ifdef __cplusplus
 }
