@@ -3,6 +3,7 @@
 [![Travis](https://img.shields.io/badge/release-2.1.0-blue.svg?style=plastic)](https://github.com/to9/embedded-log/releases)
 [![Travis](https://img.shields.io/badge/build-passing-brightgreen.svg?style=plastic)](https://github.com/to9/embedded-log/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/to9/embedded-log?style=flat&logo=github)](https://github.com/to9/embedded-log/stargazers)
+[![Language](https://img.shields.io/badge/language-C-blue.svg?style=flat)]()
 
 ```
                  _              _     _          _   _             
